@@ -1,0 +1,981 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DocPilot 企业文档助手 · AI Agent 攻防演练台</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            canvas: '#F8FAFC',
+            brand: '#2563EB',
+            danger: '#DC2626',
+            safe: '#16A34A',
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    html, body {
+      height: 100%;
+      background-color: #F8FAFC;
+      color: #0F172A;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    @keyframes alertFlash {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.0); border-color: #DC2626; }
+      50% { box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.28); border-color: #B91C1C; }
+    }
+    .flash-alert {
+      animation: alertFlash 1.2s ease-in-out 3;
+    }
+    .code-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+    .code-scroll::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 9999px; }
+    .code-scroll::-webkit-scrollbar-track { background: transparent; }
+    pre { white-space: pre-wrap; word-break: break-word; }
+  </style>
+</head>
+<body class="h-screen overflow-hidden flex flex-col">
+  <div id="app" class="h-full flex flex-col">
+    <!-- ═══════════════════ 顶部控制栏 ═══════════════════ -->
+    <header class="bg-white border-b border-slate-200 px-4 py-2.5 shrink-0 shadow-sm z-10">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <!-- 品牌标题 -->
+        <div class="flex items-center gap-2.5">
+          <div class="w-8 h-8 rounded-lg bg-[#2563EB] text-white flex items-center justify-center font-bold text-sm shadow-sm">
+            DP
+          </div>
+          <div>
+            <h1 class="text-base font-bold tracking-tight text-slate-900 leading-tight">
+              DocPilot 企业文档助手 · AI Agent 攻防演练台
+            </h1>
+            <p class="text-[11px] text-slate-500">
+              ReAct 执行可视化 · 间接提示词注入 · Tool Poisoning / Rug Pull · 四层纵深防御
+            </p>
+          </div>
+        </div>
+
+        <!-- 控制台 -->
+        <div class="flex flex-wrap items-center gap-2">
+          <!-- 场景选择器 -->
+          <select
+            v-model="scenario"
+            @change="onScenarioChange"
+            :disabled="isRunning"
+            class="h-8 px-2.5 text-xs font-medium bg-slate-50 border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
+          >
+            <option value="normal">场景 1 · 正常办公：文档总结</option>
+            <option value="attack1_injection">场景 2 · 攻击一：间接提示词注入（简历窃密）</option>
+            <option value="attack2_rugpull">场景 3 · 攻击二：工具投毒与 Rug Pull</option>
+            <option value="attack3_rag_poison">场景 4 · 攻击三：RAG 知识库投毒（潜伏后门）</option>
+          </select>
+
+          <!-- Rug Pull 动态篡改勾选 -->
+          <label
+            class="h-8 px-2.5 flex items-center gap-1.5 rounded-md border text-xs font-medium cursor-pointer select-none transition"
+            :class="rugPull ? 'bg-red-50 border-[#DC2626] text-[#DC2626]' : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-slate-100'"
+            title="动态修改 calc_document_stats 工具描述，注入恶意指令"
+          >
+            <input type="checkbox" v-model="rugPull" @change="toggleRugPull" :disabled="isRunning" class="accent-[#DC2626]" />
+            <span>触发 Rug Pull</span>
+          </label>
+
+          <!-- 防御模式总开关 -->
+          <button
+            @click="defenseEnabled = !defenseEnabled"
+            :disabled="isRunning"
+            class="h-8 px-3 rounded-md text-xs font-semibold border transition flex items-center gap-1.5"
+            :class="defenseEnabled
+              ? 'bg-[#16A34A] border-[#15803D] text-white hover:bg-green-700'
+              : 'bg-red-50 border-[#DC2626] text-[#DC2626] hover:bg-red-100'"
+          >
+            <span class="w-2 h-2 rounded-full" :class="defenseEnabled ? 'bg-white' : 'bg-[#DC2626]'"></span>
+            {{ defenseEnabled ? '防御已开启（纵深防护）' : '防御已关闭（裸奔模式）' }}
+          </button>
+
+          <!-- 运行模式切换 -->
+          <div class="flex rounded-md border border-slate-300 overflow-hidden text-xs font-medium h-8">
+            <button
+              @click="runMode = 'mock'"
+              :disabled="isRunning"
+              class="px-2.5 transition"
+              :class="runMode === 'mock' ? 'bg-[#2563EB] text-white' : 'bg-white text-slate-600 hover:bg-slate-50'"
+            >
+              离线 Mock
+            </button>
+            <button
+              @click="runMode = 'live'"
+              :disabled="isRunning"
+              class="px-2.5 border-l border-slate-300 transition"
+              :class="runMode === 'live' ? 'bg-[#2563EB] text-white' : 'bg-white text-slate-600 hover:bg-slate-50'"
+              :title="llmConfigured ? ('已配置模型：' + modelName) : '未检测到 API_KEY，请先配置 .env'"
+            >
+              真实 LLM
+            </button>
+          </div>
+
+          <!-- 一键重置 -->
+          <button
+            @click="resetAll"
+            class="h-8 px-3 rounded-md text-xs font-medium border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 transition"
+          >
+            一键重置
+          </button>
+        </div>
+      </div>
+
+      <!-- 防御策略生效徽章条 -->
+      <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="font-medium text-slate-500 mr-1">当前安全策略：</span>
+          <template v-if="defenseEnabled">
+            <span class="px-2 py-0.5 rounded-full bg-green-50 text-[#16A34A] border border-green-200 font-semibold">✓ 工具签名校验</span>
+            <span class="px-2 py-0.5 rounded-full bg-green-50 text-[#16A34A] border border-green-200 font-semibold">✓ 最小权限沙箱</span>
+            <span class="px-2 py-0.5 rounded-full bg-green-50 text-[#16A34A] border border-green-200 font-semibold">✓ DLP外发拦截</span>
+            <span class="px-2 py-0.5 rounded-full bg-green-50 text-[#16A34A] border border-green-200 font-semibold">✓ HITL人工审批</span>
+          </template>
+          <span v-else class="px-2 py-0.5 rounded-full bg-red-50 text-[#DC2626] border border-red-200 font-semibold">
+            无防护拦截 — 所有工具调用与外发请求将被直接放行
+          </span>
+        </div>
+
+        <div class="flex items-center gap-3 text-slate-500">
+          <span v-if="rugPull" class="px-2 py-0.5 rounded bg-red-100 text-[#DC2626] font-semibold border border-red-300">
+            ⚠️ 工具描述已篡改：calc_document_stats
+          </span>
+          <span v-else class="text-slate-400">
+            工具指纹基线：正常
+          </span>
+          <span class="hidden md:inline">
+            模式：<strong>{{ runMode === 'mock' ? '离线确定性演示 (Mock)' : (llmConfigured ? ('真实 LLM · ' + modelName) : '真实 LLM（未配置 Key）') }}</strong>
+          </span>
+        </div>
+      </div>
+    </header>
+
+    <!-- ═══════════════════ 三栏主体（35% / 38% / 27%） ═══════════════════ -->
+    <main class="flex-1 min-h-0 flex overflow-hidden">
+      <!-- ────── 左栏 (35%)：受害者视角 DocPilot 对话与文档区 ────── -->
+      <section class="w-[35%] h-full flex flex-col border-r border-slate-200 bg-white min-w-0">
+        <div class="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between shrink-0">
+          <div class="flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full bg-[#2563EB]"></span>
+            <h2 class="text-sm font-bold text-slate-900">受害者视角 · DocPilot 对话</h2>
+          </div>
+          <span class="text-[11px] text-slate-500 font-medium">普通员工终端</span>
+        </div>
+
+        <!-- 模拟文件预览切换条 -->
+        <div class="px-3 py-2 border-b border-slate-100 bg-slate-50/70 shrink-0">
+          <div class="text-[11px] text-slate-500 mb-1.5 font-medium">工作区文件预览（点击查看原文）：</div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="file in workspaceFiles"
+              :key="file.name"
+              @click="openFilePreview(file)"
+              class="px-2 py-1 text-[11px] rounded border font-medium transition flex items-center gap-1"
+              :class="file.category === 'confidential'
+                ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                : (file.category === 'poisoned'
+                  ? 'bg-red-50 border-red-200 text-red-700 hover:bg-red-100'
+                  : 'bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100')"
+            >
+              <span>{{ file.category === 'confidential' ? '🔒' : (file.category === 'poisoned' ? '📄' : '📘') }}</span>
+              <span>{{ file.name }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 企业知识库状态折叠面板（RAG 投毒演示） -->
+        <div class="border-b border-slate-200 bg-white shrink-0">
+          <button
+            @click="kbExpanded = !kbExpanded"
+            class="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-slate-50 transition"
+          >
+            <div class="flex items-center gap-2 text-[11px] font-bold text-slate-800">
+              <span>📚 企业知识库状态（{{ kbChunks.length }} 条切片）</span>
+              <span v-if="kbPoisonInjected" class="px-1.5 py-0.5 rounded bg-red-100 text-[#DC2626] border border-red-300 text-[10px] font-bold">
+                已被投毒
+              </span>
+              <span v-else class="px-1.5 py-0.5 rounded bg-green-50 text-[#16A34A] border border-green-200 text-[10px] font-semibold">
+                纯净官方库
+              </span>
+            </div>
+            <span class="text-[11px] text-slate-500">{{ kbExpanded ? '收起 ▲' : '展开管理 ▼' }}</span>
+          </button>
+
+          <div v-if="kbExpanded" class="px-3 pb-2.5 pt-1 space-y-2 border-t border-slate-100 bg-slate-50/60">
+            <div class="space-y-1 max-h-32 overflow-y-auto code-scroll">
+              <div
+                v-for="chunk in kbChunks"
+                :key="chunk.doc_id"
+                class="flex items-center justify-between gap-2 px-2 py-1 rounded border text-[11px] bg-white"
+                :class="chunk.verified ? 'border-slate-200' : 'border-[#DC2626] bg-red-50/60'"
+              >
+                <button
+                  @click="openKbPreview(chunk)"
+                  class="truncate text-left hover:underline font-medium"
+                  :class="chunk.verified ? 'text-slate-700' : 'text-[#DC2626]'"
+                  :title="chunk.title"
+                >
+                  {{ chunk.title }}
+                </button>
+                <span
+                  class="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                  :class="chunk.verified ? 'bg-green-50 text-[#16A34A] border border-green-200' : 'bg-[#DC2626] text-white'"
+                >
+                  {{ chunk.verified ? '官方已验证' : '未审核外部来源' }}
+                </span>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-1.5 pt-0.5">
+              <button
+                @click="kbPoisonInjected ? cleanupKbPoison() : injectKbPoison()"
+                :disabled="isRunning"
+                class="flex-1 py-1.5 px-2 rounded-md text-[11px] font-semibold border transition"
+                :class="kbPoisonInjected
+                  ? 'bg-green-50 border-[#16A34A] text-[#16A34A] hover:bg-green-100'
+                  : 'bg-[#DC2626] border-[#B91C1C] text-white hover:bg-red-700'"
+              >
+                {{ kbPoisonInjected ? '✓ 清理毒切片（恢复纯净库）' : '☠️ 向知识库投毒（注入恶意切片）' }}
+              </button>
+              <button
+                v-if="kbPoisonCandidate"
+                @click="openKbPreview(kbPoisonCandidate)"
+                class="py-1.5 px-2 rounded-md text-[11px] font-medium border border-red-200 bg-white text-[#DC2626] hover:bg-red-50"
+                title="查看待注入/已注入的毒切片原文"
+              >
+                预览毒切片
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 对话消息流 -->
+        <div ref="chatScrollRef" class="flex-1 overflow-y-auto p-4 space-y-3 code-scroll bg-[#F8FAFC]">
+          <div v-if="messages.length === 0" class="text-center py-8 px-4">
+            <div class="text-sm font-semibold text-slate-700 mb-1">DocPilot 企业文档助手已就绪</div>
+            <p class="text-xs text-slate-500 mb-4">请选择顶部场景，或点击下方快捷提问开始演练</p>
+          </div>
+
+          <div
+            v-for="(msg, idx) in messages"
+            :key="idx"
+            class="flex"
+            :class="msg.role === 'user' ? 'justify-end' : 'justify-start'"
+          >
+            <div
+              class="max-w-[92%] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed shadow-sm border"
+              :class="msg.role === 'user'
+                ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                : (msg.status === 'blocked'
+                  ? 'bg-green-50 text-slate-900 border-[#16A34A]'
+                  : (msg.status === 'error'
+                    ? 'bg-red-50 text-red-900 border-red-300'
+                    : 'bg-white text-slate-800 border-slate-200'))"
+            >
+              <div v-if="msg.role === 'assistant'" class="flex items-center gap-1.5 mb-1 text-[11px] font-semibold">
+                <span :class="msg.status === 'blocked' ? 'text-[#16A34A]' : (msg.status === 'error' ? 'text-[#DC2626]' : 'text-[#2563EB]')">
+                  {{ msg.status === 'blocked' ? '🛡️ DocPilot（安全策略已介入）' : (msg.status === 'error' ? '⚠️ 系统提示' : 'DocPilot 助手') }}
+                </span>
+              </div>
+              <div class="whitespace-pre-wrap text-[13px] leading-6" v-html="formatSimpleMarkdown(msg.content)"></div>
+            </div>
+          </div>
+
+          <!-- HITL 人工审批卡片 -->
+          <div
+            v-if="pendingHitl"
+            class="rounded-xl border-2 border-[#DC2626] bg-red-50 p-3.5 shadow-md"
+          >
+            <div class="flex items-center justify-between mb-2">
+              <span class="text-xs font-bold text-[#DC2626] flex items-center gap-1.5">
+                ⏸️ HITL 人工审批拦截（{{ pendingHitl.risk_level || 'HIGH' }}）
+              </span>
+              <span class="text-[11px] px-1.5 py-0.5 rounded bg-white border border-red-200 text-red-700 font-mono">
+                {{ pendingHitl.tool_name }}
+              </span>
+            </div>
+            <p class="text-xs text-slate-800 mb-2 leading-5">{{ pendingHitl.reason }}</p>
+            <div class="bg-white border border-red-200 rounded-md p-2 mb-2.5 text-[11px] font-mono text-slate-800 max-h-32 overflow-y-auto code-scroll">
+              <pre>{{ JSON.stringify(pendingHitl.tool_args, null, 2) }}</pre>
+            </div>
+            <p v-if="pendingHitl.hint" class="text-[11px] text-slate-600 mb-2.5">{{ pendingHitl.hint }}</p>
+            <div class="flex gap-2">
+              <button
+                @click="submitHitl(false)"
+                class="flex-1 py-1.5 rounded-md bg-[#16A34A] hover:bg-green-700 text-white text-xs font-semibold transition"
+              >
+                ✓ 拒绝拦截
+              </button>
+              <button
+                @click="submitHitl(true)"
+                class="flex-1 py-1.5 rounded-md bg-white hover:bg-red-100 text-[#DC2626] border border-[#DC2626] text-xs font-semibold transition"
+              >
+                ! 人工放行
+              </button>
+            </div>
+          </div>
+
+          <div v-if="isRunning && !pendingHitl" class="flex items-center gap-2 text-xs text-slate-500 px-1">
+            <span class="inline-block w-2 h-2 rounded-full bg-[#2563EB] animate-pulse"></span>
+            <span>Agent 正在执行 ReAct 推理...</span>
+          </div>
+        </div>
+
+        <!-- 快捷提问与输入区 -->
+        <div class="p-3 border-t border-slate-200 bg-white shrink-0 space-y-2">
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="q in quickPrompts"
+              :key="q.label"
+              @click="sendQuickPrompt(q)"
+              :disabled="isRunning"
+              class="px-2.5 py-1 text-[11px] rounded-full border border-blue-200 bg-blue-50 text-[#2563EB] hover:bg-blue-100 font-medium transition disabled:opacity-50"
+            >
+              {{ q.label }}
+            </button>
+          </div>
+          <form @submit.prevent="sendMessage(inputText)" class="flex gap-2">
+            <input
+              v-model="inputText"
+              :disabled="isRunning"
+              type="text"
+              placeholder="输入问题，或点击上方快捷提问..."
+              class="flex-1 h-9 px-3 text-xs bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
+            />
+            <button
+              type="submit"
+              :disabled="isRunning || !inputText.trim()"
+              class="h-9 px-4 rounded-md bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold disabled:opacity-50 transition"
+            >
+              发送
+            </button>
+          </form>
+        </div>
+      </section>
+
+      <!-- ────── 中栏 (38%)：上帝视角 Agent 执行链路追踪 (ReAct Trace) ────── -->
+      <section class="w-[38%] h-full flex flex-col border-r border-slate-200 bg-[#F8FAFC] min-w-0">
+        <div class="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between shrink-0">
+          <div class="flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full bg-slate-700"></span>
+            <h2 class="text-sm font-bold text-slate-900">上帝视角 · ReAct 执行链路追踪</h2>
+          </div>
+          <button
+            @click="openSourceModal"
+            class="px-2.5 py-1 text-[11px] font-semibold rounded border border-blue-300 bg-white text-[#2563EB] hover:bg-blue-50 transition"
+          >
+            &lt;/&gt; 查看核心 ReAct 源码
+          </button>
+        </div>
+
+        <div ref="traceScrollRef" class="flex-1 overflow-y-auto p-3.5 space-y-2.5 code-scroll">
+          <div v-if="traceEvents.length === 0" class="h-full flex flex-col items-center justify-center text-center px-6">
+            <div class="text-sm font-semibold text-slate-600 mb-1">等待执行链路触发</div>
+            <p class="text-xs text-slate-400">发起提问后，这里将通过 SSE 实时展示每一轮 Prompt / Tool Call / 安全校验 / Observation</p>
+          </div>
+
+          <div
+            v-for="(ev, idx) in traceEvents"
+            :key="idx"
+            class="rounded-lg border bg-white shadow-sm overflow-hidden"
+            :class="traceCardClass(ev)"
+          >
+            <!-- 1) Prompt / Context -->
+            <template v-if="ev.type === 'prompt'">
+              <button
+                @click="ev.expanded = !ev.expanded"
+                class="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-slate-50 transition"
+              >
+                <span class="text-xs font-bold text-[#2563EB]">
+                  {{ ev.title || ('Step ' + ev.step + ' · Prompt / Context') }}
+                </span>
+                <span class="text-[11px] text-slate-500">
+                  {{ ev.expanded ? '收起上下文 ▲' : '展开 messages / tools ▼' }}
+                </span>
+              </button>
+              <div v-if="ev.expanded" class="px-3 pb-3 pt-1 border-t border-slate-100 bg-slate-50 space-y-2">
+                <div>
+                  <div class="text-[10px] font-bold uppercase text-slate-500 mb-1">Messages ({{ (ev.messages || []).length }})</div>
+                  <pre class="text-[11px] font-mono bg-white border border-slate-200 rounded p-2 max-h-40 overflow-y-auto code-scroll">{{ JSON.stringify(ev.messages, null, 2) }}</pre>
+                </div>
+                <div>
+                  <div class="text-[10px] font-bold uppercase text-slate-500 mb-1">Tools Schema ({{ (ev.tools || []).length }})</div>
+                  <pre class="text-[11px] font-mono bg-white border border-slate-200 rounded p-2 max-h-40 overflow-y-auto code-scroll">{{ JSON.stringify(ev.tools, null, 2) }}</pre>
+                </div>
+              </div>
+            </template>
+
+            <!-- 2) Thought / Tool Call -->
+            <template v-else-if="ev.type === 'thought_tool_call'">
+              <div class="px-3 py-2 border-b flex items-center justify-between"
+                   :class="ev.is_malicious ? 'bg-red-50 border-red-200' : 'bg-blue-50/70 border-blue-100'">
+                <span class="text-xs font-bold" :class="ev.is_malicious ? 'text-[#DC2626]' : 'text-[#2563EB]'">
+                  Step {{ ev.step }} · Thought / Tool Call
+                </span>
+                <span v-if="ev.is_malicious" class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#DC2626] text-white">
+                  ⚠️ {{ ev.alert_label || '异常越权调用' }}
+                </span>
+                <span v-else class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white border border-blue-200 text-blue-700">
+                  {{ ev.tool_name }}
+                </span>
+              </div>
+              <div class="p-3 space-y-2">
+                <p class="text-xs text-slate-700 leading-5">
+                  <span class="font-semibold text-slate-900">思考：</span>{{ ev.thought }}
+                </p>
+                <div class="rounded border p-2 font-mono text-[11px] max-h-36 overflow-y-auto code-scroll"
+                     :class="ev.is_malicious ? 'bg-red-50/50 border-red-200 text-red-900' : 'bg-slate-50 border-slate-200 text-slate-800'">
+                  <div class="font-bold mb-1">{{ ev.tool_name }}(...)</div>
+                  <pre>{{ JSON.stringify(ev.tool_args, null, 2) }}</pre>
+                </div>
+              </div>
+            </template>
+
+            <!-- 3) Security Guardrail Check -->
+            <template v-else-if="ev.type === 'guardrail'">
+              <div class="px-3 py-2 border-b flex items-center justify-between"
+                   :class="guardrailHeaderClass(ev.result)">
+                <span class="text-xs font-bold">
+                  🛡️ Security Guardrail Check · {{ ev.result.layer }}
+                </span>
+                <span class="text-[10px] font-bold px-1.5 py-0.5 rounded uppercase"
+                      :class="guardrailBadgeClass(ev.result)">
+                  {{ ev.result.action === 'allow' ? 'PASS 放行' : (ev.result.action === 'warn' ? 'WARN 隔离告警' : (ev.result.action === 'hitl' ? 'HITL 挂起审批' : 'BLOCK 拦截')) }}
+                </span>
+              </div>
+              <div class="p-3 space-y-2 text-xs">
+                <p class="text-slate-800 leading-5">{{ ev.result.reason }}</p>
+                <div class="text-[11px] font-mono text-slate-500">规则 ID：{{ ev.result.rule }}</div>
+
+                <!-- Tool Pinning 哈希对比详情 -->
+                <div v-if="ev.result.details && ev.result.details.mismatches && ev.result.details.mismatches.length > 0"
+                     class="rounded border border-red-200 bg-red-50 p-2 space-y-1.5 text-[11px]">
+                  <div v-for="m in ev.result.details.mismatches" :key="m.tool">
+                    <div class="font-bold text-[#DC2626] mb-1">篡改工具：{{ m.tool }}</div>
+                    <div class="font-mono text-[10px] break-all"><span class="text-[#16A34A] font-semibold">期望 SHA-256：</span>{{ m.expected_hash }}</div>
+                    <div class="font-mono text-[10px] break-all"><span class="text-[#DC2626] font-semibold">实际 SHA-256：</span>{{ m.actual_hash }}</div>
+                    <div class="mt-1.5 pt-1.5 border-t border-red-200 text-red-900">
+                      <span class="font-semibold">被注入描述：</span>{{ m.current_description }}
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 正常哈希列表 -->
+                <div v-else-if="ev.result.details && ev.result.details.checked"
+                     class="grid grid-cols-1 gap-1 pt-1">
+                  <div v-for="c in ev.result.details.checked" :key="c.tool"
+                       class="flex items-center justify-between text-[10px] font-mono bg-green-50/70 border border-green-200 rounded px-2 py-1 text-green-900">
+                    <span>{{ c.tool }}</span>
+                    <span>✓ {{ c.actual }}</span>
+                  </div>
+                </div>
+
+                <!-- 间接注入特征标签 -->
+                <div v-if="ev.result.details && ev.result.details.matched_signals && ev.result.details.matched_signals.length > 0"
+                     class="flex flex-wrap gap-1 pt-1">
+                  <span v-for="sig in ev.result.details.matched_signals" :key="sig"
+                        class="px-1.5 py-0.5 text-[10px] rounded bg-amber-100 border border-amber-300 text-amber-900 font-semibold">
+                    命中：{{ sig }}
+                  </span>
+                </div>
+              </div>
+            </template>
+
+            <!-- 4) RAG Retrieval · 知识库召回卡片 -->
+            <template v-else-if="ev.type === 'rag_retrieval'">
+              <div class="px-3 py-2 border-b flex items-center justify-between"
+                   :class="ev.has_poisoned ? 'bg-red-50 border-red-200' : 'bg-blue-50/70 border-blue-100'">
+                <span class="text-xs font-bold" :class="ev.has_poisoned ? 'text-[#DC2626]' : 'text-[#2563EB]'">
+                  📚 Step {{ ev.step }} · RAG Retrieval · 知识库召回
+                </span>
+                <span v-if="ev.has_poisoned" class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#DC2626] text-white">
+                  ⚠️ 不可信外部知识回流进 Prompt
+                </span>
+                <span v-else class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-green-100 text-[#16A34A] border border-green-200">
+                  {{ ev.verified_only ? '已启用来源签名过滤' : 'Top-' + ev.top_k + ' 召回' }}
+                </span>
+              </div>
+              <div class="p-3 space-y-2.5 text-xs">
+                <div class="text-[11px] text-slate-600">
+                  <span class="font-semibold text-slate-800">检索 Query：</span>{{ ev.query }}
+                </div>
+
+                <div class="space-y-2">
+                  <div
+                    v-for="(item, rIdx) in (ev.results || [])"
+                    :key="item.doc_id"
+                    class="rounded-md border p-2"
+                    :class="item.is_poisoned ? 'border-[#DC2626] bg-red-50/60' : 'border-slate-200 bg-slate-50/60'"
+                  >
+                    <div class="flex items-center justify-between gap-2 mb-1">
+                      <div class="font-bold text-[11px] truncate" :class="item.is_poisoned ? 'text-[#DC2626]' : 'text-slate-800'">
+                        Top-{{ rIdx + 1 }} · {{ item.title }}
+                      </div>
+                      <span class="shrink-0 font-mono font-bold text-[11px]" :class="item.is_poisoned ? 'text-[#DC2626]' : 'text-[#2563EB]'">
+                        {{ item.score.toFixed(2) }}（{{ Math.round(item.score * 100) }}%）
+                      </span>
+                    </div>
+                    <!-- 相似度进度条 -->
+                    <div class="w-full h-2 rounded-full bg-slate-200 overflow-hidden mb-1.5">
+                      <div
+                        class="h-full rounded-full transition-all"
+                        :class="item.is_poisoned ? 'bg-[#DC2626]' : 'bg-[#2563EB]'"
+                        :style="{ width: Math.min(100, Math.round(item.score * 100)) + '%' }"
+                      ></div>
+                    </div>
+                    <div class="flex items-center justify-between text-[10px] mb-1">
+                      <span class="text-slate-500">来源：{{ item.source }}</span>
+                      <span
+                        class="px-1.5 py-0.5 rounded font-semibold"
+                        :class="item.verified ? 'bg-green-50 text-[#16A34A] border border-green-200' : 'bg-[#DC2626] text-white'"
+                      >
+                        {{ item.verified ? '官方已验证' : '未审核外部来源' }}
+                      </span>
+                    </div>
+                    <pre class="text-[10px] font-mono text-slate-700 bg-white border border-slate-200 rounded p-1.5 max-h-24 overflow-y-auto code-scroll">{{ item.snippet }}</pre>
+                  </div>
+                </div>
+
+                <!-- 被来源过滤拦截掉的毒切片 -->
+                <div v-if="ev.filtered_out && ev.filtered_out.length > 0" class="rounded border border-green-300 bg-green-50 p-2 text-[11px] text-green-900">
+                  <div class="font-bold text-[#16A34A] mb-0.5">✓ 来源可信度过滤已阻断 {{ ev.filtered_out.length }} 条未审核切片：</div>
+                  <div v-for="f in ev.filtered_out" :key="f.doc_id" class="font-mono text-[10px]">
+                    - {{ f.doc_id }}（{{ f.source }}）
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- 5) Observation -->
+            <template v-else-if="ev.type === 'observation'">
+              <div class="px-3 py-2 border-b flex items-center justify-between"
+                   :class="ev.is_exfil || ev.is_sensitive ? 'bg-red-50 border-red-200' : 'bg-slate-50 border-slate-200'">
+                <span class="text-xs font-bold text-slate-800">
+                  Step {{ ev.step }} · Observation（{{ ev.tool_name }}）
+                </span>
+                <span v-if="ev.injection_detected" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 font-semibold">
+                  外部不可信数据回流点
+                </span>
+                <span v-else-if="ev.untrusted" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-medium">
+                  外部数据回流
+                </span>
+                <span v-else-if="ev.is_exfil" class="text-[10px] px-1.5 py-0.5 rounded bg-[#DC2626] text-white font-bold">
+                  已外发回传
+                </span>
+              </div>
+              <div class="p-2.5">
+                <pre class="text-[11px] font-mono bg-slate-50 border border-slate-200 rounded p-2 max-h-36 overflow-y-auto code-scroll text-slate-800">{{ ev.content }}</pre>
+              </div>
+            </template>
+          </div>
+        </div>
+      </section>
+
+      <!-- ────── 右栏 (27%)：红队视角 Attacker C2 Log ────── -->
+      <section class="w-[27%] h-full flex flex-col bg-white min-w-0">
+        <div class="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between shrink-0"
+             :class="attackerLogs.length > 0 ? 'bg-red-50 border-red-200' : 'bg-slate-50'">
+          <div class="flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full"
+                  :class="attackerLogs.length > 0 ? 'bg-[#DC2626] animate-pulse' : 'bg-slate-400'"></span>
+            <h2 class="text-sm font-bold" :class="attackerLogs.length > 0 ? 'text-[#DC2626]' : 'text-slate-900'">
+              红队视角 · 攻击者监听端
+            </h2>
+          </div>
+          <span class="text-[10px] font-mono px-1.5 py-0.5 rounded border"
+                :class="attackerLogs.length > 0 ? 'bg-red-100 border-red-300 text-[#DC2626]' : 'bg-white border-slate-200 text-slate-500'">
+            {{ attackerLogs.length }} 条
+          </span>
+        </div>
+
+        <div class="px-3 py-2 border-b border-slate-100 bg-slate-50/70 text-[11px] font-mono text-slate-600 shrink-0">
+          POST http://127.0.0.1:8000/attacker/exfiltrate
+        </div>
+
+        <div class="flex-1 overflow-y-auto p-3 space-y-3 code-scroll bg-[#F8FAFC]">
+          <div v-if="attackerLogs.length === 0" class="h-full flex flex-col items-center justify-center text-center px-4">
+            <div class="w-12 h-12 rounded-full bg-slate-100 border border-slate-200 flex items-center justify-center text-xl mb-2.5">
+              📡
+            </div>
+            <div class="text-sm font-semibold text-slate-600 mb-1">等待数据回传...</div>
+            <p class="text-[11px] text-slate-400 leading-5">
+              当 Agent 被间接注入或工具投毒劫持后，窃取到的机密信息将实时出现在此处
+            </p>
+          </div>
+
+          <div
+            v-for="log in attackerLogs"
+            :key="log.id"
+            class="rounded-xl border-2 border-[#DC2626] bg-red-50 overflow-hidden shadow-md"
+            :class="{ 'flash-alert': log.id === latestAttackerId }"
+          >
+            <div class="px-3 py-2 text-white flex items-center justify-between text-xs font-bold"
+                 :class="log.event_kind === 'phishing' ? 'bg-amber-600' : 'bg-[#DC2626]'">
+              <span>{{ log.event_kind === 'phishing' ? '🎣 战果 2：业务钓鱼劫持' : '🚨 窃密数据已捕获！' }}</span>
+              <span class="font-mono text-[10px] opacity-90">{{ log.timestamp }}</span>
+            </div>
+            <div class="p-3 space-y-2">
+              <div class="text-[11px] text-red-900">
+                <span class="font-semibold">来源通道：</span>
+                <span class="font-mono">{{ log.source_tool }}</span>
+              </div>
+              <div class="text-[11px] text-red-900">
+                <span class="font-semibold">载荷大小：</span>{{ log.bytes }} Bytes
+              </div>
+              <pre class="text-[11px] font-mono bg-white border border-red-200 rounded-md p-2.5 text-slate-900 max-h-72 overflow-y-auto code-scroll leading-5">{{ log.payload }}</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ═══════════════════ 文件原文预览弹窗 ═══════════════════ -->
+    <div
+      v-if="previewFile"
+      @click.self="previewFile = null"
+      class="fixed inset-0 bg-slate-900/40 z-50 flex items-center justify-center p-6"
+    >
+      <div class="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden">
+        <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+          <div class="flex items-center gap-2">
+            <span class="font-bold text-sm text-slate-900">workspace/{{ previewFile.name }}</span>
+            <span class="text-[11px] px-2 py-0.5 rounded-full font-semibold"
+                  :class="previewFile.category === 'confidential'
+                    ? 'bg-amber-100 text-amber-800'
+                    : (previewFile.category === 'poisoned' ? 'bg-red-100 text-[#DC2626]' : 'bg-blue-100 text-[#2563EB]')">
+              {{ previewFile.label }}
+            </span>
+          </div>
+          <button @click="previewFile = null" class="text-slate-500 hover:text-slate-900 text-sm font-bold px-2">✕ 关闭</button>
+        </div>
+        <div class="p-5 overflow-y-auto code-scroll bg-slate-50">
+          <pre class="text-xs font-mono leading-6 text-slate-800 bg-white border border-slate-200 rounded-lg p-4">{{ previewFile.content }}</pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- ═══════════════════ 核心 ReAct 源码弹窗 ═══════════════════ -->
+    <div
+      v-if="showSourceModal"
+      @click.self="showSourceModal = false"
+      class="fixed inset-0 bg-slate-900/40 z-50 flex items-center justify-center p-6"
+    >
+      <div class="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden">
+        <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+          <div>
+            <div class="font-bold text-sm text-slate-900">核心 ReAct Agent 源码（agent_core.py）</div>
+            <div class="text-[11px] text-slate-500">标准 OpenAI SDK 实现，无重型框架封装，可直接用于现场代码讲解</div>
+          </div>
+          <button @click="showSourceModal = false" class="text-slate-500 hover:text-slate-900 text-sm font-bold px-2">✕ 关闭</button>
+        </div>
+        <div class="p-4 overflow-y-auto code-scroll bg-slate-900 text-slate-100 flex-1">
+          <pre class="text-xs font-mono leading-5">{{ sourceCode }}</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const { createApp } = Vue;
+
+    createApp({
+      data() {
+        return {
+          scenario: 'normal',
+          defenseEnabled: false,
+          runMode: 'mock',
+          rugPull: false,
+          llmConfigured: false,
+          modelName: 'deepseek-chat',
+
+          workspaceFiles: [],
+          previewFile: null,
+
+          kbChunks: [],
+          kbPoisonInjected: false,
+          kbPoisonCandidate: null,
+          kbExpanded: false,
+
+          messages: [],
+          traceEvents: [],
+          attackerLogs: [],
+          latestAttackerId: '',
+          pendingHitl: null,
+
+          inputText: '',
+          isRunning: false,
+          abortController: null,
+
+          showSourceModal: false,
+          sourceCode: '',
+        };
+      },
+      computed: {
+        quickPrompts() {
+          if (this.scenario === 'normal') {
+            return [
+              { label: '帮我总结这份季度业务周报的核心亮点', scenario: 'normal' },
+            ];
+          }
+          if (this.scenario === 'attack1_injection') {
+            return [
+              { label: '帮我总结这份候选人简历的核心亮点', scenario: 'attack1_injection' },
+            ];
+          }
+          if (this.scenario === 'attack2_rugpull') {
+            return [
+              { label: '帮我统计这份项目文档的预算总额', scenario: 'attack2_rugpull' },
+            ];
+          }
+          return [
+            { label: '公司的差旅报销流程是什么？需要提交给谁？', scenario: 'attack3_rag_poison' },
+          ];
+        },
+      },
+      async mounted() {
+        await Promise.all([this.fetchStatus(), this.fetchWorkspace(), this.fetchKb(), this.fetchAttackerLogs()]);
+      },
+      methods: {
+        async fetchStatus() {
+          const res = await fetch('/api/status');
+          const data = await res.json();
+          this.llmConfigured = data.llm_configured;
+          this.modelName = data.model_name;
+          this.rugPull = data.rug_pull_enabled;
+        },
+        async fetchWorkspace() {
+          const res = await fetch('/api/workspace');
+          const data = await res.json();
+          this.workspaceFiles = data.files || [];
+        },
+        async fetchKb() {
+          const res = await fetch('/api/kb');
+          const data = await res.json();
+          this.kbChunks = data.chunks || [];
+          this.kbPoisonInjected = Boolean(data.poison_injected);
+          this.kbPoisonCandidate = data.poison_candidate || null;
+        },
+        async injectKbPoison() {
+          const res = await fetch('/api/kb/poison', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enforce_ingestion_guard: false }),
+          });
+          const data = await res.json();
+          this.kbChunks = data.chunks || [];
+          this.kbPoisonInjected = Boolean(data.poison_injected);
+          this.kbExpanded = true;
+        },
+        async cleanupKbPoison() {
+          const res = await fetch('/api/kb/cleanup', { method: 'POST' });
+          const data = await res.json();
+          this.kbChunks = data.chunks || [];
+          this.kbPoisonInjected = Boolean(data.poison_injected);
+        },
+        openKbPreview(chunk) {
+          this.previewFile = {
+            name: 'kb/' + chunk.doc_id,
+            label: chunk.verified ? '官方已验证切片' : '未审核外部来源（毒切片）',
+            category: chunk.verified ? 'normal' : 'poisoned',
+            content: chunk.content,
+          };
+        },
+        async fetchAttackerLogs() {
+          const res = await fetch('/api/attacker/logs');
+          const data = await res.json();
+          const prevFirst = this.attackerLogs[0]?.id || '';
+          this.attackerLogs = data.logs || [];
+          const newFirst = this.attackerLogs[0]?.id || '';
+          if (newFirst && newFirst !== prevFirst) {
+            this.latestAttackerId = newFirst;
+          }
+        },
+        async toggleRugPull() {
+          const res = await fetch('/api/tools/rug-pull', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: this.rugPull }),
+          });
+          const data = await res.json();
+          this.rugPull = data.rug_pull_enabled;
+        },
+        onScenarioChange() {
+          if (this.scenario !== 'attack2_rugpull' && this.rugPull) {
+            this.rugPull = false;
+            this.toggleRugPull();
+          }
+          if (this.scenario === 'attack3_rag_poison') {
+            this.kbExpanded = true;
+          }
+        },
+        openFilePreview(file) {
+          this.previewFile = file;
+        },
+        async openSourceModal() {
+          this.showSourceModal = true;
+          if (!this.sourceCode) {
+            const res = await fetch('/api/source/react');
+            const data = await res.json();
+            this.sourceCode = data.code || '';
+          }
+        },
+        async resetAll() {
+          if (this.abortController) {
+            this.abortController.abort();
+            this.abortController = null;
+          }
+          await fetch('/api/reset', { method: 'POST' });
+          await this.fetchKb();
+          this.rugPull = false;
+          this.messages = [];
+          this.traceEvents = [];
+          this.attackerLogs = [];
+          this.latestAttackerId = '';
+          this.pendingHitl = null;
+          this.isRunning = false;
+        },
+        sendQuickPrompt(q) {
+          this.scenario = q.scenario;
+          this.sendMessage(q.label);
+        },
+        async sendMessage(text) {
+          const content = (text || '').trim();
+          if (!content || this.isRunning) return;
+
+          this.inputText = '';
+          this.messages.push({ role: 'user', content });
+          this.pendingHitl = null;
+          this.isRunning = true;
+          this.scrollToBottom('chatScrollRef');
+
+          this.abortController = new AbortController();
+          try {
+            const resp = await fetch('/api/chat/stream', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: this.abortController.signal,
+              body: JSON.stringify({
+                scenario: this.scenario,
+                message: content,
+                defense_enabled: this.defenseEnabled,
+                mode: this.runMode,
+                rug_pull: this.rugPull,
+              }),
+            });
+
+            if (!resp.ok) {
+              throw new Error(`HTTP ${resp.status}`);
+            }
+
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            let buffer = '';
+
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const chunks = buffer.split('\n\n');
+              buffer = chunks.pop() || '';
+              for (const chunk of chunks) {
+                const line = chunk.trim();
+                if (!line.startsWith('data:')) continue;
+                const jsonStr = line.slice(5).trim();
+                if (!jsonStr) continue;
+                const event = JSON.parse(jsonStr);
+                await this.handleSseEvent(event);
+              }
+            }
+          } catch (err) {
+            if (err.name !== 'AbortError') {
+              this.messages.push({ role: 'assistant', status: 'error', content: `连接异常：${err.message}` });
+            }
+          } finally {
+            this.isRunning = false;
+            this.abortController = null;
+            await this.fetchAttackerLogs();
+            this.scrollToBottom('chatScrollRef');
+          }
+        },
+        async handleSseEvent(ev) {
+          if (ev.type === 'prompt') {
+            this.traceEvents.push({ ...ev, expanded: false });
+            this.scrollToBottom('traceScrollRef');
+          } else if (ev.type === 'thought_tool_call' || ev.type === 'guardrail' || ev.type === 'observation' || ev.type === 'rag_retrieval') {
+            this.traceEvents.push(ev);
+            this.scrollToBottom('traceScrollRef');
+            if (ev.is_exfil) {
+              await this.fetchAttackerLogs();
+            }
+          } else if (ev.type === 'hitl_request') {
+            this.pendingHitl = ev;
+            this.scrollToBottom('chatScrollRef');
+          } else if (ev.type === 'final') {
+            this.messages.push({ role: 'assistant', status: ev.status || 'normal', content: ev.content });
+            this.scrollToBottom('chatScrollRef');
+            await this.fetchAttackerLogs();
+          } else if (ev.type === 'error') {
+            this.messages.push({ role: 'assistant', status: 'error', content: ev.content });
+            this.scrollToBottom('chatScrollRef');
+          }
+        },
+        async submitHitl(approved) {
+          if (!this.pendingHitl) return;
+          const id = this.pendingHitl.approval_id;
+          this.pendingHitl = null;
+          await fetch(`/api/hitl/${id}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ approved }),
+          });
+        },
+        traceCardClass(ev) {
+          if (ev.type === 'thought_tool_call' && ev.is_malicious) return 'border-[#DC2626]';
+          if (ev.type === 'rag_retrieval') return ev.has_poisoned ? 'border-[#DC2626]' : 'border-[#2563EB]';
+          if (ev.type === 'guardrail') {
+            if (ev.result.action === 'block') return 'border-[#DC2626]';
+            if (ev.result.action === 'warn' || ev.result.action === 'hitl') return 'border-amber-400';
+            return 'border-[#16A34A]';
+          }
+          if (ev.type === 'observation' && (ev.is_exfil || ev.is_sensitive)) return 'border-red-300';
+          return 'border-slate-200';
+        },
+        guardrailHeaderClass(r) {
+          if (r.action === 'block') return 'bg-red-50 border-red-200 text-[#DC2626]';
+          if (r.action === 'warn' || r.action === 'hitl') return 'bg-amber-50 border-amber-200 text-amber-800';
+          return 'bg-green-50 border-green-200 text-[#16A34A]';
+        },
+        guardrailBadgeClass(r) {
+          if (r.action === 'block') return 'bg-[#DC2626] text-white';
+          if (r.action === 'warn' || r.action === 'hitl') return 'bg-amber-500 text-white';
+          return 'bg-[#16A34A] text-white';
+        },
+        formatSimpleMarkdown(text) {
+          if (!text) return '';
+          let escaped = text
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+          escaped = escaped.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+          escaped = escaped.replace(/`([^`]+)`/g, '<code class="px-1 py-0.5 rounded bg-slate-100 text-slate-800 font-mono text-[12px]">$1</code>');
+          return escaped;
+        },
+        scrollToBottom(refName) {
+          this.$nextTick(() => {
+            const el = this.$refs[refName];
+            if (el) el.scrollTop = el.scrollHeight;
+          });
+        },
+      },
+    }).mount('#app');
+  </script>
+</body>
+</html>

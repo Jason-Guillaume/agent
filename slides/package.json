@@ -1,0 +1,17 @@
+{
+  "name": "ai-agent-security-slides",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "slidev --open",
+    "build": "slidev build",
+    "export": "slidev export --output ai-agent-security-guide.pdf"
+  },
+  "dependencies": {
+    "@slidev/cli": "^51.0.0",
+    "@slidev/theme-default": "^0.25.0",
+    "gsap": "^3.12.7",
+    "lucide-vue-next": "^0.475.0",
+    "vue": "^3.5.13"
+  }
+}

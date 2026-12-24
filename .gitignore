@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+.DS_Store
+slides/node_modules/
+slides/dist/
+slides/*.pdf
